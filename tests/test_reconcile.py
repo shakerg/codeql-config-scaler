@@ -1,0 +1,160 @@
+import base64
+import hashlib
+import unittest
+from unittest.mock import patch
+from scaler.config import Config
+from scaler.github import SyncError, ApiError
+from scaler.reconcile import reconcile, managed_bytes, managed_source, paged
+
+SRC=b'name: customer config\nqueries:\n  - uses: security-extended\n'
+CFG=Config('example-org','central-config','CONFIG_SOURCE','42','123','/key')
+
+class FakeGitHub:
+    def __init__(self):
+        self.repos={'central-config':5,'alpha':7,'beta':8}
+        self.selected={7}
+        self.files={'central-config':SRC}
+        self.props={}
+        self.calls=[]
+        self.events=[]
+        self.permissions={'contents':'write','organization_private_registries':'read','organization_custom_properties':'write'}
+        self.property_failure=False
+        self.main={k:'a'*40 for k in self.repos}
+    def request(self,method,path,token,body=None):
+        self.calls.append((method,path,body))
+        if path=='/app/installations/123':return {'account':{'login':CFG.owner},'repository_selection':'all'}
+        if path=='/app/installations/123/access_tokens':
+            if body.get('repositories'):
+                assert body['repositories'][0]=='central-config'
+                assert body['permissions']['contents']=='write'
+                target=body['repositories'][1]
+                assert target in self.repos
+                return {'token':'write-'+target,'permissions':body['permissions'],
+                        'repositories':[{'name':n} for n in body['repositories']]}
+            assert body['permissions']['contents']=='read'
+            return {'token':'read','permissions':body['permissions']}
+        if path.startswith('/installation/repositories?'):
+            return {'total_count':3,'repositories':[{'id':i,'name':n,'full_name':CFG.owner+'/'+n} for n,i in self.repos.items()]}
+        if path.startswith('/orgs/example-org/private-registries/'):
+            return {'name':CFG.registry_name,'registry_type':'git_source',
+                    'url':'https://github.com/example-org/central-config','visibility':'selected',
+                    'selected_repository_ids':sorted(self.selected)}
+        if path.startswith('/orgs/example-org/properties/values?'):
+            return [{'repository_id':i,'repository_name':n,'properties':[
+                {'property_name':CFG.property_name,'value':self.props.get(n)}]} for n,i in self.repos.items()]
+        if path=='/orgs/example-org/properties/values' and method=='PATCH':
+            name=body['repository_names'][0]
+            assert len(body['repository_names'])==1
+            if self.property_failure:raise ApiError(403,method,path)
+            self.props[name]=body['properties'][0]['value']
+            self.events.append(('property',name,self.props[name]));return {}
+        if path.startswith('/repos/example-org/'):
+            parts=path.split('/')
+            name=parts[3]
+            if path==f'/repos/example-org/{name}':
+                return {'id':self.repos[name],'full_name':'example-org/'+name,
+                        'default_branch':'main','archived':False,'disabled':False}
+            if path.endswith('/properties/values'):
+                return [{'property_name':CFG.property_name,'value':self.props[name]}] if self.props.get(name) else []
+            if path.endswith('/branches/main'):
+                return {'commit':{'sha':self.main[name]}}
+            if '/contents/' in path:
+                if method=='GET':
+                    if name not in self.files:raise ApiError(404,method,path)
+                    return {'type':'file','encoding':'base64','content':base64.b64encode(self.files[name]).decode(),
+                            'sha':hashlib.sha256(self.files[name]).hexdigest()}
+                if method=='PUT':
+                    assert body['branch']=='main'
+                    if name in self.files:assert body['sha']==hashlib.sha256(self.files[name]).hexdigest()
+                    self.files[name]=base64.b64decode(body['content'])
+                    self.main[name]='b'*40
+                    self.events.append(('file-write',name));return {}
+                if method=='DELETE':
+                    assert body['sha']==hashlib.sha256(self.files[name]).hexdigest()
+                    del self.files[name];self.main[name]='c'*40
+                    self.events.append(('file-delete',name));return {}
+        raise AssertionError((method,path))
+
+class Tests(unittest.TestCase):
+    def run_reconcile(self,g,apply=False):return reconcile(g,CFG,'jwt',apply)
+    def test_selected_install_update_idempotent(self):
+        g=FakeGitHub()
+        p=self.run_reconcile(g)
+        self.assertEqual(p['targets']['alpha']['status'],'INSTALL_OR_UPDATE')
+        self.assertFalse(g.events)
+        r=self.run_reconcile(g,True)
+        self.assertEqual(r['targets']['alpha']['status'],'DIRECT_WRITTEN')
+        self.assertEqual(g.events,[('file-write','alpha'),('property','alpha',CFG.local_property)])
+        self.assertEqual(managed_source(g.files['alpha']),SRC)
+        self.assertEqual(self.run_reconcile(g,True)['targets']['alpha']['status'],'UNCHANGED')
+    def test_deselection_property_before_delete(self):
+        g=FakeGitHub();self.run_reconcile(g,True);g.events=[];g.selected.clear()
+        self.assertEqual(self.run_reconcile(g,True)['targets']['alpha']['status'],'DIRECT_REMOVED')
+        self.assertEqual(g.events,[('property','alpha',None),('file-delete','alpha')])
+        self.assertNotIn('alpha',g.files)
+        self.assertNotIn('alpha',self.run_reconcile(g)['targets'])
+    def test_interrupted_removal_orphan_is_retried(self):
+        g=FakeGitHub();g.selected.clear();g.files['alpha']=managed_bytes(SRC)
+        self.assertEqual(self.run_reconcile(g,True)['targets']['alpha']['status'],'DIRECT_REMOVED')
+        self.assertEqual(g.events,[('file-delete','alpha')])
+    def test_repository_identity_change_blocks_all_mutations(self):
+        g=FakeGitHub();old=g.request
+        def changed(method,path,token,body=None):
+            value=old(method,path,token,body)
+            if path=='/repos/example-org/alpha':value['id']=999
+            return value
+        g.request=changed
+        with self.assertRaisesRegex(SyncError,'repository unavailable'):
+            self.run_reconcile(g,True)
+        self.assertFalse(g.events)
+    def test_removal_does_not_depend_on_valid_central_source(self):
+        g=FakeGitHub();g.selected.clear();g.files['alpha']=managed_bytes(SRC)
+        g.files.pop('central-config')
+        self.assertEqual(self.run_reconcile(g,True)['targets']['alpha']['status'],'DIRECT_REMOVED')
+    def test_human_property_file_untouched(self):
+        g=FakeGitHub();g.selected.clear();g.files['beta']=b'name: human\n';g.props['beta']=CFG.local_property
+        self.assertEqual(self.run_reconcile(g,True)['targets'],{})
+        self.assertFalse(g.events)
+    def test_selected_unmanaged_blocks_all(self):
+        g=FakeGitHub();g.selected={7,8};g.files['beta']=b'name: human\n'
+        with self.assertRaisesRegex(SyncError,'manual review'):
+            self.run_reconcile(g,True)
+        self.assertFalse(g.events)
+    def test_property_denial_leaves_file_for_retry(self):
+        g=FakeGitHub();g.property_failure=True
+        with self.assertRaises(ApiError):self.run_reconcile(g,True)
+        self.assertEqual(g.events,[('file-write','alpha')]);self.assertNotIn('alpha',g.props)
+        g.property_failure=False
+        self.run_reconcile(g,True)
+        self.assertEqual(g.props['alpha'],CFG.local_property)
+    def test_registry_missing_ids_fail_closed(self):
+        g=FakeGitHub();old=g.request
+        def broken(method,path,token,body=None):
+            val=old(method,path,token,body)
+            if '/private-registries/' in path:val.pop('selected_repository_ids')
+            return val
+        g.request=broken
+        with self.assertRaisesRegex(SyncError,'IDs absent'):self.run_reconcile(g,True)
+        self.assertFalse(g.events)
+    def test_marker_tamper_fails_closed(self):
+        g=FakeGitHub();g.files['alpha']=managed_bytes(SRC)+b'# human edit\n'
+        with self.assertRaisesRegex(SyncError,'marker invalid'):
+            self.run_reconcile(g,True)
+        self.assertFalse(g.events)
+    def test_inventory_mismatch_fails(self):
+        g=FakeGitHub();old=g.request
+        def broken(method,path,token,body=None):
+            val=old(method,path,token,body)
+            if path.startswith('/installation/repositories?'):val['total_count']=4
+            return val
+        g.request=broken
+        with self.assertRaisesRegex(SyncError,'short page'):self.run_reconcile(g,True)
+        self.assertFalse(g.events)
+    def test_paged_two_pages(self):
+        class Pages:
+            def request(self,method,path,token):
+                page=int(path.rsplit('page=',1)[1])
+                return {'total_count':101,'repositories':[{'id':i} for i in range(100)] if page==1 else [{'id':100}]}
+        self.assertEqual(len(list(paged(Pages(),'/installation/repositories','token','repositories'))),101)
+
+if __name__=='__main__':unittest.main()

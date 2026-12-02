@@ -1,0 +1,27 @@
+services:
+  scaler:
+    build: .
+    image: codeql-config-scaler:local
+    user: "${SCALER_UID:?set to owner UID of the mounted 0600 App key}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      GITHUB_ORG: ${GITHUB_ORG:?required}
+      SOURCE_REPO: ${SOURCE_REPO:?required}
+      GIT_SOURCE_REGISTRY: ${GIT_SOURCE_REGISTRY:?required}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:?required}
+      GITHUB_INSTALLATION_ID: ${GITHUB_INSTALLATION_ID:?required}
+      GITHUB_APP_KEY_PATH: /run/secrets/app.pem
+      POLL_SECONDS: ${POLL_SECONDS:-1800}
+      MAX_TARGETS: ${MAX_TARGETS:-100}
+    volumes:
+      - type: bind
+        source: ${APP_KEY_HOST_PATH:?required}
+        target: /run/secrets/app.pem
+        read_only: true
+    command: ["--apply"]
+    # No ports: this worker only makes outbound HTTPS calls to api.github.com.
