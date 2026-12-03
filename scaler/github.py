@@ -1,4 +1,3 @@
-"""Small, bounded GitHub REST client and installation-token minting."""
 import base64
 import json
 import re
