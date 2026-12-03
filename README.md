@@ -1,67 +1,116 @@
 # CodeQL Config Scaler
 
-A self-contained GitHub Actions workflow that distributes one centrally maintained CodeQL `config.yml` to repositories selected by an organization's **Git Source private registry**. It builds a short-lived Docker image on each run, uses a GitHub App to commit a managed copy directly to each selected repository's `main` branch, and sets `github-codeql-config-file=./.github/codeql/config.yml` only after verifying the file. On deselection it clears that property first, then removes only a verified App-managed file. No PAT, long-running host, database, webhook or inbound port is required.
+Distribute one central CodeQL `config.yml` to repositories selected in an organization's Git Source private registry. A scheduled GitHub Actions workflow builds an ephemeral Docker image and uses a GitHub App to write the managed file to each selected repository's `main` branch. It sets the repository's `github-codeql-config-file` property **only after** confirming the file was written. On deselection, it clears the property **before** removing a verified App-managed file.
 
-**Release scope:** single organization, one source repository and GitHub App installation; `main` default branches; fixed source `config.yml` and target `.github/codeql/config.yml`. GitHub schedules are best effort, not an exact timer. This is not a measured high-scale product. The workflow in this public upstream is **inert until `SCALER_ENABLED=true` is set** in repository variables; do not put your private central config or App key in this public repository.
+No PAT, persistent server, PR workflow, inbound webhook, or database is required. The public repository is a **template, not an active installation**: its workflow skips until `SCALER_ENABLED=true` is set in that repository's Actions variables. **Keep your central configuration and App private key in your own private organization repository, not here.**
 
-## 1. Create your private source repository
+## At a glance
 
-Copy this repository's `Dockerfile`, `.dockerignore`, `scaler/`, `tests/`, and `.github/workflows/codeql-config-sync.yml` into a **new private repository owned by your organization**. Copy `config.example.yml` to `config.yml`, then replace its sample with your reviewed CodeQL configuration on `main`. Keep the code, workflow and central config in that same repository; the workflow infers organization and source repository from its own location. Preserve `LICENSE` and this guide if you redistribute the package. Alternatively, create a private repository from a clone of this project and push the source files there. Do not fork into a public repository if your config is private.
+| Component | Purpose |
+| --- | --- |
+| Private source repository | Holds the reviewed `config.yml`, this worker, its Dockerfile, and the workflow. |
+| Organization-owned GitHub App | Grants scoped, short-lived installation tokens to read the selection and write selected targets. |
+| Git Source private registry | Its **Selected repositories** list is the enrollment switch. |
+| GitHub Actions | Builds and runs the worker about every 30 minutes, or on manual dispatch. |
 
-The central YAML must be nonempty and <=1 MiB. External `queries: uses:` references require separate access from the target CodeQL jobs; distributing YAML does not supply their credentials. This worker does not enable CodeQL Default Setup on its own.
+**Before you begin:** You need organization-admin access to register/install an App, configure the Git Source registry and custom property, and add Actions secrets/variables to your private source repository. Have a disposable target with a `main` default branch for the first test. The App must be permitted to write its default branch under your repository rulesets.
 
-## 2. Create and install the GitHub App
+**Supported scope:** one organization, one source repository and App installation; source `config.yml`, target `.github/codeql/config.yml`, and target default branch `main`. The source must be nonempty and no larger than 1 MiB. No production capacity or API-limit savings are claimed.
 
-As an organization administrator, register a **private GitHub App owned by the same organization**. Install it on **All repositories** (current and future) so a repository can be enrolled or removed solely by Git Source selection. This grants broad App authority; the worker narrows each write token to the source repo plus one validated target. Required App permissions:
+## 1. Prepare a private source repository
 
-- Repository: **Contents — Read and write**. Metadata read is implicit.
-- Organization: **Private registries — Read** and **Custom properties — Read and write** (organization custom properties for repositories, not repository Custom properties).
-- No Pull requests, Actions, Workflows, Administration or webhook permissions are needed. Disable the App webhook: Actions schedules the worker.
+1. Create a **private** repository owned by your organization with `main` as its default branch.
+2. Copy `Dockerfile`, `.dockerignore`, `scaler/`, `tests/`, and `.github/workflows/codeql-config-sync.yml` from this repository into it. If you redistribute the package, retain `LICENSE`; you can also retain this guide. Alternatively, clone this project and push the source files to a new private repository.
+3. Copy `config.example.yml` to `config.yml` at the repository root. Replace the sample with your reviewed CodeQL configuration and commit it on `main`.
 
-Record the numeric App ID and installation ID. Generate an App PEM private key; it will be stored as a **repository Actions secret**, not committed to Git. If you change App permissions after installing, accept the updated grants on the Installed GitHub Apps settings page. Branch protections/rulesets can reject direct writes despite Contents permission; grant a deliberate narrow App exception if appropriate, rather than weakening organization-wide rules.
+Keep the code, workflow, and central config in the **same** repository: the workflow derives the organization and source-repo names from its own GitHub context. Do not fork into a public repository if your config is private. External `queries: uses:` references require separate access from the target's CodeQL jobs; copying the YAML does not supply their credentials. This worker does not enable CodeQL Default Setup itself.
 
-The organization needs a non-required Text custom property named `github-codeql-config-file`. If it already exists, inspect its definition and current values. It may remain non-editable by repository actors: the App writes each value via the organization property endpoint, restricted to one validated repository per call.
+## 2. Register and install the GitHub App
 
-### Recommended org-wide protection for managed paths
+Register a **private GitHub App owned by the same organization**. Install it on **All repositories**, including future repositories, so Git Source selection alone can enroll or remove a target. This installation grants broad Contents-write authority even though the worker narrows each write token to the source repository and one validated target. Review that trust boundary before proceeding.
 
-For organizations whose GitHub plan supports it, create an **organization-level push ruleset** targeting **All repositories**, with **Restrict file paths** for `.github/codeql/**/*`. This blocks ordinary pushes that change files under `.github/codeql/`, including the managed config; push rulesets for private/internal repositories also apply across their fork networks. Add **only this GitHub App** to the ruleset's bypass list so its direct create/update/delete commits can proceed. With the ruleset active, **only this App can push changes under `.github/codeql/` unless you explicitly add another bypass actor to that ruleset**; ordinary users and other Apps are blocked. Do not grant a broad owner/admin/team bypass merely for convenience. Preview the ruleset if your plan supports evaluation, then validate: a normal user's push changing `.github/codeql/config.yml` is blocked, while a manual `apply=true` worker run can create/update the file and a deselection can delete it. Confirm the rule's path pattern covers the immediate file as well as nested files in your GitHub UI. This ruleset protects a path on push; it does **not** prevent an authorized org admin from changing the ruleset or the App's credentials/permissions. GitHub documents push rulesets for private/internal repositories; check your plan and repository visibility rather than assuming this protection is available for every public repo. See [GitHub's organization ruleset guide](https://docs.github.com/en/organizations/managing-organization-settings/creating-rulesets-for-repositories-in-your-organization).
+Configure these App permissions:
 
-## 3. Configure the Git Source selection
+| Scope | Permission | Why |
+| --- | --- | --- |
+| Repository | **Contents: Read and write** | Commit and delete the target YAML directly. Metadata read is implicit. |
+| Organization | **Private registries: Read** | Read the selected Git Source registry. |
+| Organization | **Custom properties: Read and write** | Set/clear the organization-owned CodeQL property for one target at a time. This is **not** repository Custom properties permission. |
 
-In organization settings, create a **Git Source** private registry with URL exactly `https://github.com/<ORG>/<SOURCE_REPO>` and **Selected repositories** visibility. Record its name. The registry selected set is the enrollment switch; **do not** choose All repositories on this registry. Begin with one disposable `main`-branch target that has no human-owned `.github/codeql/config.yml` or conflicting CodeQL property. Do not select the central source as its own target. An incomplete/ambiguous registry response stops writes.
+No App Pull requests, Actions, Workflows, Administration, or webhook permission is required. Disable the App webhook: the worker polls via Actions. Record the numeric **App ID** and **installation ID**; generate an App PEM private key for the Actions secret in step 4. Never commit the PEM. If you later change App permissions, accept the updated grants on the Installed GitHub Apps page.
 
-## 4. Configure Actions secrets and variables in the private source repository
+The organization needs a non-required **Text** custom property called `github-codeql-config-file`. If it already exists, inspect its definition and values rather than recreating it. It may remain non-editable by repository actors: the App changes it through the organization endpoint. Branch protections and rulesets can still reject the App's direct commits despite Contents permission; grant a deliberate, narrow App bypass only if needed.
 
-In **Settings → Secrets and variables → Actions**:
+### Optional managed-path push protection — administrator action
 
-- **Secret `SCALER_APP_PRIVATE_KEY`**: complete PEM generated for the App. Never commit or print it. Rotate it in GitHub App settings and replace this secret together if compromised.
-- **Variable `SCALER_APP_ID`**: numeric App ID.
-- **Variable `SCALER_INSTALLATION_ID`**: numeric installation ID.
-- **Variable `GIT_SOURCE_REGISTRY`**: exact registry name from step 3.
-- **Variable `SCALER_ENABLED`**: set to `true` only after the above are ready. Without it, both scheduled and manual jobs are skipped; this keeps the public upstream inert.
-- **Variable `SCALER_SCHEDULE_APPLY`**: initially `false` (or absent), so scheduled runs preview only. Set to `true` after a successful manual preview and a reviewed write test.
-- **Optional variable `SCALER_MAX_TARGETS`**: maximum selected/previously managed targets; default 100, valid 1–1000. The installed-repo inventory has a fail-closed 1,000-repo cap; size the installation and API budget accordingly.
+If your plan and repository visibility support it, an org admin can create an **organization-level push ruleset** targeting **All repositories**, with **Restrict file paths** for `.github/codeql/**/*`. Add **only this App** to that ruleset's bypass list. When the rule is active and covers a repository/path, ordinary users and other Apps cannot push changes there unless the admin explicitly grants them bypass. Push rulesets on private/internal repositories also apply across their fork networks. Check your plan and visibility; do not assume the same protection is available for every public repo.
 
-The workflow's default `GITHUB_TOKEN` has only `contents: read` for its source checkout. It writes the App key to a mode-0600 temporary runner file, bind-mounts it read-only into a nonroot Docker container, then deletes the temporary file. The worker mints short-lived App installation tokens; each write token covers the source and one target. No static PAT is used.
+**This package does not create or enable the ruleset.** An org admin must configure and validate it separately: confirm the pattern matches `.github/codeql/config.yml` and nested paths, verify an ordinary push is blocked, and verify an App-driven create/update and deselection delete still succeed. Avoid broad owner/admin/team bypasses for convenience. A path rule does not prevent an authorized org admin from changing the rule or the App's credentials/permissions. See [GitHub's organization ruleset guide](https://docs.github.com/en/organizations/managing-organization-settings/creating-rulesets-for-repositories-in-your-organization).
 
-## 5. Preview, start and observe
+## 3. Configure Git Source enrollment
 
-Open **Actions → Distribute CodeQL configuration → Run workflow** on the private source repository. Use `apply=false` and leave `adopt_repositories` empty. The job runs tests, builds the Dockerfile and prints a JSON preview with `installed_count`, `selected_count`, and per-target `UNCHANGED`, `INSTALL_OR_UPDATE` or `REMOVE`. A preview does not write. If it reports a conflict or failure, fix that before enabling writes. To prove direct writes, dispatch with `apply=true` and an empty adoption list, then verify the managed file, custom property and a CodeQL scan in the target.
+In organization settings, create a **Git Source** private registry with:
 
-Set `SCALER_SCHEDULE_APPLY=true` to enable scheduled writes. The cron expression is **`7,37 * * * *` UTC**: nominally minute 07 and 37 of each hour (approximately every 30 minutes), not an exact SLA. GitHub may delay or drop scheduled jobs, especially during load; scheduled workflows run only from the default branch and GitHub may disable them after inactivity. The workflow uses a concurrency group with `cancel-in-progress: false` to avoid overlapping runs *within this repository*. Check **Actions** for successful runs and alert on missed/failed cycles; the package does not configure an alert destination. Avoid a second writer in another host or repository. A manual dispatch has a separate `apply` toggle; it does not change `SCALER_SCHEDULE_APPLY`.
+- URL exactly `https://github.com/<ORG>/<SOURCE_REPO>` (substitute your actual organization and private source repo).
+- Visibility **Selected repositories**, **not All repositories**. Record its exact registry name.
+- Initially, only one disposable target whose default branch is `main` and which has no human-owned `.github/codeql/config.yml` or conflicting `github-codeql-config-file` value.
 
-To stop writes quickly, set `SCALER_SCHEDULE_APPLY=false`; for complete suspension set `SCALER_ENABLED=false` or disable the workflow. Before relying on that, inspect whether a run is already queued/in progress. The container runs only for that job and is removed afterward; **do not run Docker Compose or a persistent server** for this installation.
+Do **not** select the central source as its own target. The worker fails closed if the selected-ID response is missing or invalid, or a selected repo is inaccessible to the App. The registry selected list—not the App installation's All repositories setting—is the ongoing enrollment switch.
 
-## Enrollment, update, removal and optional adoption
+## 4. Configure Actions in your private source repository
 
-- **Enroll:** Select a repo under the Git Source registry. The next successful apply cycle verifies the App installation, complete selected ID set, source bytes, target `main` branch, property and file. It commits the App-managed file with optimistic SHA, reads it back and only then sets the local CodeQL property. It does not silently overwrite a human-owned file.
-- **Update:** Change central `config.yml` on `main`. The next cycle updates selected managed files; matching contents/property give `UNCHANGED` with no commit. The ownership marker includes a SHA-256 of the central bytes; edits to the target marker/body block writes.
-- **Remove:** Deselect the target in Git Source while keeping App access. The worker confirms ownership, clears/verifies the property, then deletes the unchanged managed file. A bounded sweep of the App installation recovers an App-managed orphan if a prior removal was interrupted after the property reset. An unselected human file is not deleted.
-- **One-time overwrite of human-owned YAML:** Default **off**. Review and preserve the existing target file (Git history retains it; export a separate backup if retention requires one). Manually dispatch `apply=false` with `adopt_repositories` set to an exact comma-separated list of **currently selected** repo names. The preview must show `ADOPT`; then manually dispatch `apply=true` with the same list. This replaces only those approved files using their observed blob SHA, records a visible adoption commit, reads back the new managed file, then sets the local property. A conflicting CodeQL property or an unlisted human file blocks the cycle. Scheduled runs always receive an empty adoption list. **After adoption, deselection will delete that now App-managed YAML**; recover the former human version from Git history to return to human ownership.
+Open **Settings → Secrets and variables → Actions** and add:
 
-File and property writes are not atomic across a repository or across multiple targets. A file write followed by a failed property write leaves a managed file for the next run to retry. Failed removal may temporarily leave an orphan that the bounded next-cycle sweep will find; do not claim removal complete until both property and file are verified. A changed repo ID, blob, branch, selection, conflicting property, invalid marker, partial inventory or wrong registry URL/type fails closed. Direct default-branch writes can fail under repo rulesets; diagnose the precise rule rather than bypassing protections broadly. The installed-repo sweep can make roughly one Contents read per nonselected repo per cycle and may hit API limits in larger orgs; tune enrollment/API budgets and do not infer 20,000-repo capacity from these tests.
+| Kind | Name | Value / effect |
+| --- | --- | --- |
+| Secret | `SCALER_APP_PRIVATE_KEY` | Full App PEM. Never commit or print it. Rotate the App key and replace this secret together if needed. |
+| Variable | `SCALER_APP_ID` | Numeric App ID. |
+| Variable | `SCALER_INSTALLATION_ID` | Numeric installation ID. |
+| Variable | `GIT_SOURCE_REGISTRY` | Exact Git Source registry name from step 3. |
+| Variable | `SCALER_ENABLED` | Set to `true` **after** the above are ready. If unset/false, manual and scheduled jobs skip. |
+| Variable | `SCALER_SCHEDULE_APPLY` | Start with `false` (or unset). Set to `true` only after a successful manual preview and write test. |
+| Optional variable | `SCALER_MAX_TARGETS` | Selected/previously managed target cap; default 100, valid 1–1000. The installed-repo inventory has a fail-closed 1,000-repo cap. |
 
-## Tests and publication checks
+The workflow's default `GITHUB_TOKEN` has only `contents: read` for checkout. It writes the App key to a mode-0600 temporary runner file, bind-mounts it read-only into a nonroot Docker container, then removes the temporary file. The worker mints short-lived App installation tokens; each write token covers the source and one target. No static PAT is used.
+
+## 5. Preview, test, then enable scheduled writes
+
+1. In your **private source repository**, open **Actions → Distribute CodeQL configuration → Run workflow**. Set `apply=false`; leave `adopt_repositories` blank. If the job is **skipped**, check `SCALER_ENABLED` before interpreting it as success.
+2. Inspect the JSON result. Confirm the expected `installed_count`, `selected_count`, and target names. Typical preview statuses are `UNCHANGED`, `INSTALL_OR_UPDATE`, or `REMOVE`. A preview makes no target changes; resolve any failure or conflict before applying.
+3. Manually run again with `apply=true` and a blank adoption list. Check the target file, the exact property value `./.github/codeql/config.yml`, and a successful CodeQL scan. If the target was already current, `UNCHANGED` is the correct no-commit outcome; for a write, expect `DIRECT_WRITTEN`. Do not infer a write from a successful job alone.
+4. Set `SCALER_SCHEDULE_APPLY=true`. Verify a **schedule-triggered** run in Actions and its target outcomes. Monitor missed or failed runs; this package does not install an alert destination.
+
+The cron is **`7,37 * * * *` UTC**: nominally minute 07 and 37 of each hour, about every 30 minutes. GitHub may delay or drop scheduled jobs, and may disable schedules after inactivity; this is **not an exact timer or completion SLA**. Scheduled runs use the default branch. The workflow concurrency group prevents overlap **within this repository**, not with another worker elsewhere. Avoid running two writers.
+
+**Pause/rollback:** Set `SCALER_SCHEDULE_APPLY=false` to stop future scheduled writes, or `SCALER_ENABLED=false`/disable the workflow for full suspension. Check for queued or in-progress runs before relying on the change. A manual `apply=true` dispatch is separate from the schedule variable. This installation needs no Docker Compose service or persistent server: the job removes its container when it finishes.
+
+## Operating the selected repositories
+
+### Enroll or update
+
+- **Enroll:** Select a repository in Git Source. On the next successful apply cycle, the worker verifies installation, selection, source bytes, target `main`, property, and current file. It commits the App-managed file with optimistic SHA, reads it back, then sets the local property. It does **not** silently overwrite a human-owned file.
+- **Update:** Change central `config.yml` on `main`. The next cycle updates selected managed files; matching contents and property return `UNCHANGED` without a commit. The ownership marker includes a SHA-256 of the central bytes. If someone edits the managed target file/marker, the worker blocks rather than overwriting it.
+
+### Remove
+
+Deselect the target in Git Source **without removing App access**. The worker verifies ownership, clears and checks the local property, then deletes only the unchanged App-managed file. A bounded installation sweep can recover an App-managed orphan after an interrupted property-first removal. An unselected human file is not deleted. Confirm **both** the property and file state before calling removal complete.
+
+### Optional one-time adoption of a human-owned YAML
+
+**Default: off; manual dispatch only.** Review the existing target YAML and preserve it as needed (Git history retains it; export another backup if retention requires one). The target must already be Git Source-selected.
+
+1. Manually dispatch `apply=false` with `adopt_repositories` set to the **exact repository name** (comma-separated names are accepted). Confirm that the preview reports `ADOPT` for the intended target.
+2. After reviewing the preview, dispatch `apply=true` with the same names. The App replaces only approved files using their observed blob SHAs, records a visible adoption commit, reads back the new managed file, and sets the local property if needed. Confirm `ADOPTED` and inspect the target.
+
+A conflicting CodeQL property or an unlisted human file blocks the cycle. Scheduled runs always receive an **empty** adoption list. **After adoption, deselection deletes that now App-managed YAML**; restore the pre-adoption human version from target Git history if you want to return to human ownership.
+
+## Safety limits and troubleshooting
+
+- File and property changes are **not atomic**, nor are multiple target writes. A file write followed by a failed property write leaves a managed file for the next run to retry. An interrupted removal may temporarily leave an orphan that the next bounded sweep finds. Inspect partial results before retrying.
+- A changed repository ID, branch, blob, selection, conflicting property, invalid marker, partial inventory, or wrong registry URL/type stops writes. If a target is blocked by a ruleset, diagnose that rule rather than bypassing protections broadly.
+- The inventory is capped at **1,000 installed repos**. The orphan-recovery sweep may read each unselected repo's metadata and target path every cycle, in addition to checks for selected repos. Request volume and runtime grow with App installation size. Monitor actual Actions duration and API rate limits; the tests do **not** demonstrate 20,000-repo capacity.
+
+## Test the package
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -69,4 +118,4 @@ docker build -t codeql-config-scaler:local .
 docker run --rm codeql-config-scaler:local --help
 ```
 
-Offline tests simulate GitHub responses for enrollment, idempotency, property-first removal, interrupted-removal recovery, repository ID pinning, human-file protection and opt-in adoption, denied property writes, invalid selection/marker and pagination. They do not prove your org's App grants, branch rules, schedule reliability, scan results or capacity. Review `LICENSE` (MIT), dependency/base-image updates, secret handling and your own config before deploying. The App registration, Git Source selection, Actions workflow and secret are all required; the public upstream is only a distributable template, not an active installation.
+Offline tests simulate GitHub responses for enrollment, idempotency, property-first removal and recovery, repository-ID pinning, human-file protection and opt-in adoption, denied property writes, invalid selection/marker, and pagination. They do **not** prove your organization's App grants, branch rules, schedule reliability, scan results, or capacity. Review the [MIT license](LICENSE), dependencies/base image, key handling, and your own config before deployment.
