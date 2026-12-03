@@ -1,0 +1,84 @@
+name: Distribute CodeQL configuration
+
+on:
+  schedule:
+    # UTC, approximate every 30 minutes. GitHub may delay or drop runs.
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: 'Write managed configs/properties; false previews only'
+        type: boolean
+        required: true
+        default: false
+      adopt_repositories:
+        description: 'Optional exact comma-separated repo names to adopt; manual runs only'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-config-sync
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    # Public upstream remains inert until each installation opts in.
+    if: vars.SCALER_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GITHUB_ORG: ${{ github.repository_owner }}
+      SOURCE_REPO: ${{ github.event.repository.name }}
+      GIT_SOURCE_REGISTRY: ${{ vars.GIT_SOURCE_REGISTRY }}
+      GITHUB_APP_ID: ${{ vars.SCALER_APP_ID }}
+      GITHUB_INSTALLATION_ID: ${{ vars.SCALER_INSTALLATION_ID }}
+      MAX_TARGETS: ${{ vars.SCALER_MAX_TARGETS || '100' }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Check out central source and worker
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0, Node 24
+        with:
+          persist-credentials: false
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -q
+      - name: Build ephemeral worker image
+        run: docker build --pull -t codeql-config-scaler:${{ github.sha }} .
+      - name: Reconcile selected repositories
+        env:
+          APP_PRIVATE_KEY: ${{ secrets.SCALER_APP_PRIVATE_KEY }}
+          SCHEDULE_APPLY: ${{ vars.SCALER_SCHEDULE_APPLY }}
+          DISPATCH_APPLY: ${{ inputs.apply }}
+          DISPATCH_ADOPT: ${{ inputs.adopt_repositories }}
+        run: |
+          set -euo pipefail
+          : "${GIT_SOURCE_REGISTRY:?Set repository variable GIT_SOURCE_REGISTRY}"
+          : "${GITHUB_APP_ID:?Set repository variable SCALER_APP_ID}"
+          : "${GITHUB_INSTALLATION_ID:?Set repository variable SCALER_INSTALLATION_ID}"
+          : "${APP_PRIVATE_KEY:?Set repository secret SCALER_APP_PRIVATE_KEY}"
+          key_file="$(mktemp "${RUNNER_TEMP}/scaler-key.XXXXXXXX")"
+          trap 'rm -f "$key_file"' EXIT
+          chmod 600 "$key_file"
+          printf '%s' "$APP_PRIVATE_KEY" > "$key_file"
+          unset APP_PRIVATE_KEY
+          args=(--once)
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${DISPATCH_ADOPT}" ]]; then
+            export ADOPT_REPOSITORIES="${DISPATCH_ADOPT}"
+          else
+            export ADOPT_REPOSITORIES=''
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" && "${SCHEDULE_APPLY}" == "true" ]] ||
+             [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${DISPATCH_APPLY}" == "true" ]]; then
+            args+=(--apply)
+          fi
+          docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,src=${key_file},dst=/run/secrets/app.pem,readonly" \
+            -e GITHUB_ORG -e SOURCE_REPO -e GIT_SOURCE_REGISTRY \
+            -e GITHUB_APP_ID -e GITHUB_INSTALLATION_ID \
+            -e MAX_TARGETS -e ADOPT_REPOSITORIES -e PYTHONDONTWRITEBYTECODE \
+            -e GITHUB_APP_KEY_PATH=/run/secrets/app.pem \
+            "codeql-config-scaler:${GITHUB_SHA}" "${args[@]}"

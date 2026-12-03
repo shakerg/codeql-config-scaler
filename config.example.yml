@@ -1,0 +1,4 @@
+# Review and customize this CodeQL configuration before enabling distribution.
+name: Organization CodeQL configuration
+queries:
+  - uses: security-extended
