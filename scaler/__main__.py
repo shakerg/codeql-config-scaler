@@ -1,4 +1,3 @@
-"""Scheduled outbound-only worker. Dry-run is default; --apply enables direct writes."""
 import argparse
 import json
 import sys
