@@ -1,4 +1,4 @@
-FROM python:3.13-alpine
+FROM python:3.15-alpine
 RUN apk add --no-cache openssl && addgroup -S scaler && adduser -S -G scaler scaler
 WORKDIR /app
 COPY --chown=scaler:scaler scaler/ /app/scaler/
