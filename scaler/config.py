@@ -1,4 +1,3 @@
-"""Validated customer configuration. No repository names or credentials in image."""
 import os
 import re
 from dataclasses import dataclass
