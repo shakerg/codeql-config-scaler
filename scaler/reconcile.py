@@ -16,8 +16,10 @@ def managed_bytes(source):
 def managed_source(content):
     if content is None:return None
     header, separator, body=content.partition(b'\n')
-    if not separator or not header.startswith(MARKER.encode()):return None
-    digest=header[len(MARKER):].decode('ascii',errors='replace')
+    if not separator:return None
+    prefix=MARKER if header.startswith(MARKER.encode()) else None
+    if prefix is None:return None
+    digest=header[len(prefix):].decode('ascii',errors='replace')
     if not re.fullmatch(r'[a-f0-9]{64}',digest) or hashlib.sha256(body).hexdigest()!=digest:
         raise SyncError('App-owned marker invalid or file edited; manual review required')
     return body
@@ -120,9 +122,12 @@ def plan_target(gh,cfg,token,name,expected_id):
     current,sha=target_file(gh,cfg,name,token,ref)
     owned=managed_source(current)
     if enrolled:
-        if current is not None and owned is None:return {'status':'UNMANAGED_CONFIG'}
         if prop not in (None,cfg.local_property):return {'status':'OTHER_PROPERTY'}
-        operation='UNCHANGED' if current==managed_bytes(source) and prop==cfg.local_property else 'INSTALL_OR_UPDATE'
+        if current is not None and owned is None:
+            if name not in cfg.adopt_repositories:return {'status':'UNMANAGED_CONFIG'}
+            operation='ADOPT'
+        else:
+            operation='UNCHANGED' if owned==source and prop==cfg.local_property else 'INSTALL_OR_UPDATE'
     else:
         if owned is None:
             return {'status':'MANUAL_PROPERTY_RESET_REQUIRED' if prop==cfg.local_property else 'NOT_SELECTED_NO_MANAGED_FILE'}
@@ -139,10 +144,10 @@ def apply_target(gh,cfg,token,name,plan,expected_id):
     fresh=plan_target(gh,cfg,token,name,expected_id)
     if fresh!=plan:raise SyncError(f'{name}: state changed before write; retry next cycle')
     assert_repo(gh,cfg,name,token,expected_id)
-    if plan['status']=='INSTALL_OR_UPDATE':
+    if plan['status'] in ('INSTALL_OR_UPDATE','ADOPT'):
         desired=managed_bytes(plan['source'])
         if desired!=plan['current']:
-            body={'message':'Sync App-managed CodeQL config '+plan['digest'][:12],
+            body={'message':('Adopt existing CodeQL config as App-managed ' if plan['status']=='ADOPT' else 'Sync App-managed CodeQL config ')+plan['digest'][:12],
                   'content':base64.b64encode(desired).decode(),'branch':'main'}
             if plan['blob_sha']:body['sha']=plan['blob_sha']
             gh.request('PUT',repo_path(cfg.owner,name)+'/contents/'+cfg.target_path,token,body)
@@ -150,7 +155,8 @@ def apply_target(gh,cfg,token,name,plan,expected_id):
                 raise SyncError(f'{name}: file write unconfirmed; property unchanged')
         if plan['prop']!=cfg.local_property:
             set_property(gh,cfg,token,name,cfg.local_property)
-        return {'status':'DIRECT_WRITTEN','digest':plan['digest']}
+        return {'status':'ADOPTED' if plan['status']=='ADOPT' else 'DIRECT_WRITTEN',
+                'digest':plan['digest']}
     if plan['prop']==cfg.local_property:
         set_property(gh,cfg,token,name,None)
     if plan['rid'] in selected_ids(gh,cfg,token):
@@ -178,6 +184,8 @@ def reconcile(gh,cfg,jwt,apply=False):
     if source_id in selected:raise SyncError('source selected as target; no writes')
     if len(selected)>cfg.max_targets:raise SyncError('selected target count over limit; no writes')
     candidates={by_id[i] for i in selected}
+    if set(cfg.adopt_repositories)-candidates:
+        raise SyncError('adoption allowlist contains a nonselected repository; no writes')
     # Sweep bounded installation inventory for owned files even after the
     # property was cleared in a prior interrupted removal. Never modify a
     # nonselected human file: ownership marker must validate first.

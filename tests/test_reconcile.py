@@ -115,6 +115,35 @@ class Tests(unittest.TestCase):
         g=FakeGitHub();g.selected.clear();g.files['beta']=b'name: human\n';g.props['beta']=CFG.local_property
         self.assertEqual(self.run_reconcile(g,True)['targets'],{})
         self.assertFalse(g.events)
+    def test_explicit_adoption_of_one_selected_human_file(self):
+        g=FakeGitHub();g.files['alpha']=b'name: human\n';g.props['alpha']=CFG.local_property
+        cfg=Config('example-org','central-config','CONFIG_SOURCE','42','123','/key',
+                   adopt_repositories=('alpha',))
+        preview=reconcile(g,cfg,'jwt',False)
+        self.assertEqual(preview['targets']['alpha']['status'],'ADOPT')
+        self.assertEqual(g.events,[])
+        result=reconcile(g,cfg,'jwt',True)
+        self.assertEqual(result['targets']['alpha']['status'],'ADOPTED')
+        self.assertEqual(managed_source(g.files['alpha']),SRC)
+        self.assertEqual(g.events,[('file-write','alpha')])
+    def test_adoption_does_not_override_other_property_or_unselected_repo(self):
+        cfg=Config('example-org','central-config','CONFIG_SOURCE','42','123','/key',
+                   adopt_repositories=('alpha',))
+        g=FakeGitHub();g.files['alpha']=b'name: human\n';g.props['alpha']='./custom/codeql.yml'
+        with self.assertRaisesRegex(SyncError,'manual review'):
+            reconcile(g,cfg,'jwt',True)
+        self.assertEqual(g.events,[])
+        g.props['alpha']=None;g.selected.clear()
+        with self.assertRaisesRegex(SyncError,'nonselected'):
+            reconcile(g,cfg,'jwt',True)
+        self.assertEqual(g.files['alpha'],b'name: human\n')
+    def test_unlisted_human_file_still_blocks_even_with_other_repo_allowlisted(self):
+        g=FakeGitHub();g.selected={7,8};g.files['beta']=b'name: human\n'
+        cfg=Config('example-org','central-config','CONFIG_SOURCE','42','123','/key',
+                   adopt_repositories=('alpha',))
+        with self.assertRaisesRegex(SyncError,'manual review'):
+            reconcile(g,cfg,'jwt',True)
+        self.assertEqual(g.events,[])
     def test_selected_unmanaged_blocks_all(self):
         g=FakeGitHub();g.selected={7,8};g.files['beta']=b'name: human\n'
         with self.assertRaisesRegex(SyncError,'manual review'):

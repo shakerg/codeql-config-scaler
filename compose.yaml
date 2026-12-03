@@ -18,6 +18,7 @@ services:
       GITHUB_APP_KEY_PATH: /run/secrets/app.pem
       POLL_SECONDS: ${POLL_SECONDS:-1800}
       MAX_TARGETS: ${MAX_TARGETS:-100}
+      ADOPT_REPOSITORIES: ${ADOPT_REPOSITORIES:-}
     volumes:
       - type: bind
         source: ${APP_KEY_HOST_PATH:?required}
