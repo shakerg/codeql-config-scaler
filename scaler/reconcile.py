@@ -1,4 +1,3 @@
-"""Fail-closed, direct-to-default-branch CodeQL config reconciliation."""
 import base64
 import hashlib
 import re
