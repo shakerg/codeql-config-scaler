@@ -1,5 +1,17 @@
 # CodeQL Config Scaler
 
+[![Demo of CodeQL Config Scaler: choose repositories, preview, apply, re-run, block on a hand-written config, and remove a repository](docs/demo/codeql-config-scaler-demo.gif)](docs/demo/codeql-config-scaler-demo.mp4)
+
+**[Watch the full-quality video](docs/demo/codeql-config-scaler-demo.mp4)** (1:35, captioned, no sound). The demo runs the real worker code against simulated GitHub responses, not a live organization. It shows:
+
+1. **Choose:** select repositories in the Git Source private registry.
+2. **Preview:** see what would change without writing anything.
+3. **Apply:** commit the managed config, then set each repository's CodeQL property.
+4. **Re-run:** make no commits when everything is already current.
+5. **Protect:** stop the run if a selected repository has a hand-written config.
+6. **Remove:** deselect a repository to clear its property and delete the managed file.
+7. **Limits:** see the default and maximum repository counts.
+
 Distribute one central CodeQL `config.yml` to repositories selected in an organization's Git Source private registry. A scheduled GitHub Actions workflow builds an ephemeral Docker image and uses a GitHub App to write the managed file to each selected repository's `main` branch. It sets the repository's `github-codeql-config-file` property **only after** confirming the file was written. On deselection, it clears the property **before** removing a verified App-managed file.
 
 No PAT, persistent server, PR workflow, inbound webhook, or database is required. The public repository is a **template, not an active installation**: its workflow skips until `SCALER_ENABLED=true` is set in that repository's Actions variables. **Keep your central configuration and App private key in your own private organization repository, not here.**
