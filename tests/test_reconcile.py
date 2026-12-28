@@ -1,10 +1,11 @@
 import base64
 import hashlib
 import unittest
+from urllib.parse import parse_qs,urlsplit
 from unittest.mock import patch
 from scaler.config import Config
 from scaler.github import SyncError, ApiError
-from scaler.reconcile import reconcile, managed_bytes, managed_source, paged
+from scaler.reconcile import reconcile, managed_bytes, managed_source, paged, ORPHAN_BATCH
 
 SRC=b'name: customer config\nqueries:\n  - uses: security-extended\n'
 CFG=Config('example-org','central-config','CONFIG_SOURCE','42','123','/key')
@@ -20,6 +21,10 @@ class FakeGitHub:
         self.permissions={'contents':'write','organization_private_registries':'read','organization_custom_properties':'write'}
         self.property_failure=False
         self.main={k:'a'*40 for k in self.repos}
+        self.default_branches={}
+    def page(self,path):
+        q=parse_qs(urlsplit(path).query);size=int(q['per_page'][0]);start=(int(q['page'][0])-1)*size
+        return list(self.repos.items())[start:start+size]
     def request(self,method,path,token,body=None):
         self.calls.append((method,path,body))
         if path=='/app/installations/123':return {'account':{'login':CFG.owner},'repository_selection':'all'}
@@ -34,14 +39,16 @@ class FakeGitHub:
             assert body['permissions']['contents']=='read'
             return {'token':'read','permissions':body['permissions']}
         if path.startswith('/installation/repositories?'):
-            return {'total_count':3,'repositories':[{'id':i,'name':n,'full_name':CFG.owner+'/'+n} for n,i in self.repos.items()]}
+            return {'total_count':len(self.repos),'repositories':[
+                {'id':i,'name':n,'full_name':CFG.owner+'/'+n,'default_branch':self.default_branches.get(n,'main')}
+                for n,i in self.page(path)]}
         if path.startswith('/orgs/example-org/private-registries/'):
             return {'name':CFG.registry_name,'registry_type':'git_source',
                     'url':'https://github.com/example-org/central-config','visibility':'selected',
                     'selected_repository_ids':sorted(self.selected)}
         if path.startswith('/orgs/example-org/properties/values?'):
             return [{'repository_id':i,'repository_name':n,'properties':[
-                {'property_name':CFG.property_name,'value':self.props.get(n)}]} for n,i in self.repos.items()]
+                {'property_name':CFG.property_name,'value':self.props.get(n)}]} for n,i in self.page(path)]
         if path=='/orgs/example-org/properties/values' and method=='PATCH':
             name=body['repository_names'][0]
             assert len(body['repository_names'])==1
@@ -53,7 +60,7 @@ class FakeGitHub:
             name=parts[3]
             if path==f'/repos/example-org/{name}':
                 return {'id':self.repos[name],'full_name':'example-org/'+name,
-                        'default_branch':'main','archived':False,'disabled':False}
+                        'default_branch':self.default_branches.get(name,'main'),'archived':False,'disabled':False}
             if path.endswith('/properties/values'):
                 return [{'property_name':CFG.property_name,'value':self.props[name]}] if self.props.get(name) else []
             if path.endswith('/branches/main'):
@@ -179,6 +186,54 @@ class Tests(unittest.TestCase):
         g.request=broken
         with self.assertRaisesRegex(SyncError,'short page'):self.run_reconcile(g,True)
         self.assertFalse(g.events)
+    def large_org(self,unselected):
+        g=FakeGitHub()
+        for i in range(unselected):
+            g.repos[f'extra-{i}']=1000+i
+        g.main={k:'a'*40 for k in g.repos}
+        return g
+    def test_large_installation_only_limits_managed_repositories(self):
+        g=self.large_org(2500)
+        r=self.run_reconcile(g,True)
+        self.assertEqual((r['installed_count'],r['selected_count']),(2503,1))
+        self.assertEqual({n:t['status'] for n,t in r['targets'].items()},{'alpha':'DIRECT_WRITTEN'})
+        g.calls=[]
+        self.run_reconcile(g,True)
+        self.assertLess(len(g.calls),ORPHAN_BATCH+100)
+    def test_large_installation_removes_deselected_repository_in_next_run(self):
+        g=self.large_org(2500);self.run_reconcile(g,True);g.selected.clear()
+        with patch('scaler.reconcile.orphan_batch',return_value=(set(),1,1)):
+            self.assertEqual(self.run_reconcile(g,True)['targets']['alpha']['status'],'DIRECT_REMOVED')
+    def test_large_installation_recovers_orphan_within_one_pass(self):
+        g=self.large_org(2500);g.selected.clear();g.files['extra-1234']=managed_bytes(SRC)
+        removed=[]
+        for run in range(6):
+            with patch('scaler.reconcile.time.time',return_value=600*CFG.interval+run*CFG.interval):
+                removed+=self.run_reconcile(g,True)['targets']
+        self.assertEqual(removed,['extra-1234'])
+        self.assertNotIn('extra-1234',g.files)
+    def test_every_other_run_dropped_still_recovers_orphans(self):
+        g=self.large_org(2500);g.selected.clear()
+        orphans={f'extra-{i}' for i in range(0,2500,100)}
+        g.files.update({n:managed_bytes(SRC) for n in orphans})
+        for run in range(0,120,2):
+            with patch('scaler.reconcile.time.time',return_value=run*CFG.interval):self.run_reconcile(g,True)
+        self.assertFalse(orphans&set(g.files))
+    def test_unselected_non_main_repository_is_not_read(self):
+        g=FakeGitHub();g.files['beta']=managed_bytes(SRC)+b'# edited\n';g.default_branches['beta']='trunk'
+        self.assertNotIn('beta',self.run_reconcile(g,True)['targets'])
+    def test_unselected_invalid_file_error_names_repository(self):
+        g=FakeGitHub();g.files['beta']=managed_bytes(SRC)+b'# edited\n'
+        with self.assertRaisesRegex(SyncError,'beta: .*marker invalid'):self.run_reconcile(g,True)
+        self.assertFalse(g.events)
+    def test_repository_created_during_listing_is_retried(self):
+        g=self.large_org(150);old=g.request
+        def growing(method,path,token,body=None):
+            if path.startswith('/installation/repositories?') and path.endswith('&page=2') and 'new' not in g.repos:
+                g.repos['new']=9999;g.main['new']='a'*40
+            return old(method,path,token,body)
+        g.request=growing
+        self.assertEqual(self.run_reconcile(g)['installed_count'],154)
     def test_paged_two_pages(self):
         class Pages:
             def request(self,method,path,token):
