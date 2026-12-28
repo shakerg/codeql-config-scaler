@@ -1,11 +1,18 @@
 import base64
 import hashlib
 import re
+import time
 from .github import SyncError, ApiError, repo_path, contents, decode_file, installation_token
 
 MARKER = '# managed-by: codeql-config-scaler; source-sha256: '
 PER_PAGE = 100
-MAX_INVENTORY = 1000
+MAX_INVENTORY = 100_000  # GitHub's documented repositories-per-organization limit
+INVENTORY_ATTEMPTS = 3
+ORPHAN_BATCH = 500
+
+
+class InventoryChanged(SyncError):
+    pass
 
 
 def managed_bytes(source):
@@ -50,14 +57,16 @@ def paged(gh,path,token,key=None):
         data=gh.request('GET',f'{path}?per_page={PER_PAGE}&page={page}',token)
         if key:
             items=data.get(key); observed=data.get('total_count')
-            if type(observed) is not int or observed<1 or observed>MAX_INVENTORY or (total is not None and observed!=total):
-                raise SyncError('repository inventory count invalid/changed; no writes')
+            if type(observed) is not int or observed<1 or observed>MAX_INVENTORY:
+                raise SyncError('repository inventory count invalid; no writes')
+            if total is not None and observed!=total:
+                raise InventoryChanged('repository inventory count changed; no writes')
             total=observed
         else:items=data
         if not isinstance(items,list) or len(items)>PER_PAGE:
             raise SyncError('inventory page invalid; no writes')
         if not items and total is not None and count<total:
-            raise SyncError('repository inventory incomplete; no writes')
+            raise InventoryChanged('repository inventory incomplete; no writes')
         for item in items:
             count+=1
             if count>MAX_INVENTORY or (total is not None and count>total):
@@ -65,23 +74,53 @@ def paged(gh,path,token,key=None):
             yield item
         if key and count==total:return
         if len(items)<PER_PAGE:
-            if key and count!=total:raise SyncError('repository inventory short page; no writes')
+            if key and count!=total:raise InventoryChanged('repository inventory short page; no writes')
             return
     raise SyncError('inventory pagination exceeded cap; no writes')
 
 
 def inventory(gh,cfg,token):
-    by_id={};names=set()
+    # Large listings span many requests, so repositories can be added or removed midway.
+    for attempt in range(1,INVENTORY_ATTEMPTS+1):
+        try:return read_inventory(gh,cfg,token)
+        except InventoryChanged:
+            if attempt==INVENTORY_ATTEMPTS:raise
+
+
+def read_inventory(gh,cfg,token):
+    by_id={};names=set();main_ids=set()
     for r in paged(gh,'/installation/repositories',token,'repositories'):
         rid,name=r.get('id'),r.get('name')
         if (type(rid) is not int or rid<=0 or not isinstance(name,str)
-                or r.get('full_name','').lower()!=f'{cfg.owner}/{name}'.lower()
-                or rid in by_id or name in names):
-            raise SyncError('invalid/duplicate installed repository; no writes')
+                or r.get('full_name','').lower()!=f'{cfg.owner}/{name}'.lower()):
+            raise SyncError('invalid installed repository; no writes')
+        if rid in by_id or name in names:
+            raise InventoryChanged('duplicate installed repository; no writes')
         repo_path(cfg.owner,name)
         by_id[rid]=name;names.add(name)
+        if r.get('default_branch','main')=='main':main_ids.add(rid)
     if cfg.source_repo not in names:raise SyncError('source repo not in App installation')
-    return by_id
+    return by_id,main_ids
+
+
+def property_enrolled_ids(gh,cfg,token):
+    ids=set()
+    for entry in paged(gh,f'/orgs/{cfg.owner}/properties/values',token):
+        rid,props=entry.get('repository_id'),entry.get('properties')
+        if type(rid) is not int or not isinstance(props,list):
+            raise SyncError('organization property values invalid; no writes')
+        if any(p.get('property_name')==cfg.property_name and p.get('value')==cfg.local_property for p in props):
+            ids.add(rid)
+    return ids
+
+
+def orphan_batch(ids,slot):
+    # Stateless rotation: every ID is covered once per full pass. Reshuffling each
+    # pass keeps regularly dropped scheduled runs from always skipping the same IDs.
+    batches=max(1,-(-len(ids)//ORPHAN_BATCH))
+    cycle,index=divmod(slot,batches)
+    order=sorted(ids,key=lambda i:hashlib.sha256(f'{cycle}:{i}'.encode()).digest())
+    return set(order[index*ORPHAN_BATCH:(index+1)*ORPHAN_BATCH]),index+1,batches
 
 
 def property_value(gh,cfg,token,name):
@@ -176,7 +215,7 @@ def reconcile(gh,cfg,jwt,apply=False):
     if inst.get('account',{}).get('login','').lower()!=cfg.owner.lower() or inst.get('repository_selection') not in ('all','selected'):
         raise SyncError('installation owner/scope mismatch')
     read=installation_token(gh,jwt,cfg.installation_id,cfg.owner,cfg.source_repo)
-    by_id=inventory(gh,cfg,read)
+    by_id,main_ids=inventory(gh,cfg,read)
     selected=selected_ids(gh,cfg,read)
     if selected-set(by_id):raise SyncError('selected repo lacks App access; no writes')
     source_id=next(i for i,n in by_id.items() if n==cfg.source_repo)
@@ -185,16 +224,23 @@ def reconcile(gh,cfg,jwt,apply=False):
     candidates={by_id[i] for i in selected}
     if set(cfg.adopt_repositories)-candidates:
         raise SyncError('adoption allowlist contains a nonselected repository; no writes')
-    # Sweep bounded installation inventory for owned files even after the
-    # property was cleared in a prior interrupted removal. Never modify a
-    # nonselected human file: ownership marker must validate first.
-    for name in sorted(set(by_id.values())-{cfg.source_repo}-candidates):
+    # Deselected repositories normally still carry our property. Files left after an
+    # interrupted removal do not, so also check a rotating batch of the others.
+    # Never modify a nonselected human file: ownership marker must validate first.
+    unselected=main_ids-selected-{source_id}
+    flagged=property_enrolled_ids(gh,cfg,read)&unselected
+    batch,index,batches=orphan_batch(unselected-flagged,int(time.time()//cfg.interval))
+    for rid in sorted(flagged|batch,key=by_id.get):
+        name=by_id[rid]
+        try:
+            file,_=target_file(gh,cfg,name,read,'main')
+            if managed_source(file) is None:continue
+        except SyncError as e:raise SyncError(f'{name}: {e}') from None
         repo=gh.request('GET',repo_path(cfg.owner,name),read)
         if repo.get('default_branch')!='main':continue
-        if repo.get('id')!=next(i for i,n in by_id.items() if n==name):
+        if repo.get('id')!=rid:
             raise SyncError('repository identity changed during sweep; no writes')
-        file,_=target_file(gh,cfg,name,read,'main')
-        if file is not None and managed_source(file) is not None:candidates.add(name)
+        candidates.add(name)
     if len(candidates)>cfg.max_targets:raise SyncError('managed target count over limit; no writes')
     ids_by_name={n:i for i,n in by_id.items()}
     plans={};tokens={}
@@ -207,4 +253,5 @@ def reconcile(gh,cfg,jwt,apply=False):
         plans[name]=plan
     results={name:apply_target(gh,cfg,tokens[name],name,plans[name],ids_by_name[name]) for name in sorted(plans)} if apply else {
         name:{'status':p['status'],**({'digest':p['digest']} if 'digest' in p else {})} for name,p in plans.items()}
-    return {'status':'RECONCILED','installed_count':len(by_id),'selected_count':len(selected),'targets':results}
+    return {'status':'RECONCILED','installed_count':len(by_id),'selected_count':len(selected),
+            'orphan_batch':f'{index}/{batches}','targets':results}

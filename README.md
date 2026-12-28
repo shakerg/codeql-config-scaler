@@ -39,7 +39,7 @@ Keep the code, workflow, and central config in the **same** repository: the work
 
 ## 2. Register and install the GitHub App
 
-Register a **private GitHub App owned by the same organization**. Install it on **All repositories**, including future repositories, so Git Source selection alone can enroll or remove a target. This installation grants broad Contents-write authority even though the worker narrows each write token to the source repository and one validated target. Review that trust boundary before proceeding.
+Register a **private GitHub App owned by the same organization**. Install it on **All repositories**, including future repositories, so Git Source selection alone can enroll or remove a target. Installed repositories that are not selected do not count toward the managed-repository cap. This installation grants broad Contents-write authority even though the worker narrows each write token to the source repository and one validated target. Review that trust boundary before proceeding.
 
 Configure these App permissions:
 
@@ -81,14 +81,14 @@ Open **Settings → Secrets and variables → Actions** and add:
 | Variable | `GIT_SOURCE_REGISTRY` | Exact Git Source registry name from step 3. |
 | Variable | `SCALER_ENABLED` | Set to `true` **after** the above are ready. If unset/false, manual and scheduled jobs skip. |
 | Variable | `SCALER_SCHEDULE_APPLY` | Start with `false` (or unset). Set to `true` only after a successful manual preview and write test. |
-| Optional variable | `SCALER_MAX_TARGETS` | Selected/previously managed target cap; default 100, valid 1–1000. The installed-repo inventory has a fail-closed 1,000-repo cap. |
+| Optional variable | `SCALER_MAX_TARGETS` | Cap on managed repositories: those selected, plus any awaiting removal. Default 100, valid 1–1000. Repositories that merely have the App installed do not count. |
 
 The workflow's default `GITHUB_TOKEN` has only `contents: read` for checkout. It writes the App key to a mode-0600 temporary runner file, bind-mounts it read-only into a nonroot Docker container, then removes the temporary file. The worker mints short-lived App installation tokens; each write token covers the source and one target. No static PAT is used.
 
 ## 5. Preview, test, then enable scheduled writes
 
 1. In your **private source repository**, open **Actions → Distribute CodeQL configuration → Run workflow**. Set `apply=false`; leave `adopt_repositories` blank. If the job is **skipped**, check `SCALER_ENABLED` before interpreting it as success.
-2. Inspect the JSON result. Confirm the expected `installed_count`, `selected_count`, and target names. Typical preview statuses are `UNCHANGED`, `INSTALL_OR_UPDATE`, or `REMOVE`. A preview makes no target changes; resolve any failure or conflict before applying.
+2. Inspect the JSON result. Confirm the expected `installed_count`, `selected_count`, and target names. `orphan_batch` shows which cleanup batch ran, such as `3/40` (see [Safety limits](#safety-limits-and-troubleshooting)). Typical preview statuses are `UNCHANGED`, `INSTALL_OR_UPDATE`, or `REMOVE`. A preview makes no target changes; resolve any failure or conflict before applying.
 3. Manually run again with `apply=true` and a blank adoption list. Check the target file, the exact property value `./.github/codeql/config.yml`, and a successful CodeQL scan. If the target was already current, `UNCHANGED` is the correct no-commit outcome; for a write, expect `DIRECT_WRITTEN`. Do not infer a write from a successful job alone.
 4. Set `SCALER_SCHEDULE_APPLY=true`. Verify a **schedule-triggered** run in Actions and its target outcomes. Monitor missed or failed runs; this package does not install an alert destination.
 
@@ -105,7 +105,7 @@ The cron is **`7,37 * * * *` UTC**: nominally minute 07 and 37 of each hour, abo
 
 ### Remove
 
-Deselect the target in Git Source **without removing App access**. The worker verifies ownership, clears and checks the local property, then deletes only the unchanged App-managed file. A bounded installation sweep can recover an App-managed orphan after an interrupted property-first removal. An unselected human file is not deleted. Confirm **both** the property and file state before calling removal complete.
+Deselect the target in Git Source **without removing App access**. The worker verifies ownership, clears and checks the local property, then deletes only the unchanged App-managed file. The worker finds deselected repositories by their CodeQL property, so removal normally happens in the next successful apply run. If a removal is interrupted after the property is cleared, the rotating cleanup check finds the leftover file in a later run. An unselected human file is not deleted. Confirm **both** the property and file state before calling removal complete.
 
 ### Optional one-time adoption of a human-owned YAML
 
@@ -118,9 +118,20 @@ A conflicting CodeQL property or an unlisted human file blocks the cycle. Schedu
 
 ## Safety limits and troubleshooting
 
-- File and property changes are **not atomic**, nor are multiple target writes. A file write followed by a failed property write leaves a managed file for the next run to retry. An interrupted removal may temporarily leave an orphan that the next bounded sweep finds. Inspect partial results before retrying.
+- File and property changes are **not atomic**, nor are multiple target writes. A file write followed by a failed property write leaves a managed file for the next run to retry. An interrupted removal may temporarily leave an orphan that the rotating cleanup check finds later. Inspect partial results before retrying.
 - A changed repository ID, branch, blob, selection, conflicting property, invalid marker, partial inventory, or wrong registry URL/type stops writes. If a target is blocked by a ruleset, diagnose that rule rather than bypassing protections broadly.
-- The inventory is capped at **1,000 installed repos**. The orphan-recovery sweep may read each unselected repo's metadata and target path every cycle, in addition to checks for selected repos. Request volume and runtime grow with App installation size. Monitor actual Actions duration and API rate limits; the tests do **not** demonstrate 20,000-repo capacity.
+- **Managed repositories are capped at 1,000; installed repositories are not.** The worker accepts up to 100,000 installed repositories, GitHub's limit for one organization.
+- **Leftover files are checked in rotation.** Each run checks up to 500 unselected repositories, in an order that is reshuffled after every full pass. With 20,000 installed repositories, a full pass takes 40 runs, or about 20 hours if no scheduled runs are dropped. The batch changes with each 30-minute window, so a preview and a later apply can check different repositories.
+- **API use depends mostly on how many repositories are selected.** The table shows simulated requests per run when nothing has changed. Each unselected repository whose CodeQL property is already `./.github/codeql/config.yml` adds one more. New or updated targets also add more.
+
+  | Installed | Selected | Requests per run |
+  | --- | --- | --- |
+  | 1,000 | 1 | about 530 |
+  | 20,000 | 1 | about 900 |
+  | 20,000 | 100 | about 1,800 |
+  | 20,000 | 999 | about 9,900 |
+
+  At two runs per hour, the last row can exceed GitHub's hourly limit for an App installation, even on GitHub Enterprise Cloud. Enroll large groups in stages; GitHub also limits how quickly content can be created. A run stopped by a rate limit fails, and a later run retries the remaining work. Monitor actual Actions duration and [API rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). These counts come from offline simulation, not a live organization of that size.
 
 ## Test the package
 
@@ -130,4 +141,4 @@ docker build -t codeql-config-scaler:local .
 docker run --rm codeql-config-scaler:local --help
 ```
 
-Offline tests simulate GitHub responses for enrollment, idempotency, property-first removal and recovery, repository-ID pinning, human-file protection and opt-in adoption, denied property writes, invalid selection/marker, and pagination. They do **not** prove your organization's App grants, branch rules, schedule reliability, scan results, or capacity. Review the [MIT license](LICENSE), dependencies/base image, key handling, and your own config before deployment.
+Offline tests simulate GitHub responses for enrollment, idempotency, property-first removal and recovery, repository-ID pinning, human-file protection and opt-in adoption, denied property writes, invalid selection/marker, pagination, and installations larger than 1,000 repositories. They do **not** prove your organization's App grants, branch rules, schedule reliability, scan results, or capacity. Review the [MIT license](LICENSE), dependencies/base image, key handling, and your own config before deployment.
